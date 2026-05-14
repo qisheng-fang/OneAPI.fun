@@ -1,0 +1,72 @@
+name: Sync Upstream & Strip Promotion
+
+# 每天检查 + 手动触发
+on:
+  schedule:
+    - cron: '0 4 * * *'  # 每天中午12点（UTC+8）
+  workflow_dispatch:       # 手动触发
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - name: Checkout clean branch
+        uses: actions/checkout@v4
+        with:
+          ref: clean
+          fetch-depth: 0
+
+      - name: Fetch upstream tags
+        run: |
+          git remote add upstream https://github.com/EKKOLearnAI/hermes-web-ui.git || true
+          git fetch upstream --tags
+
+      - name: Check for new upstream version
+        id: check
+        run: |
+          # 获取当前分支基础 commit 对应的最高 tag
+          LATEST_MERGED=$(git tag --merged HEAD | grep '^v' | sort -V | tail -1)
+          # 获取上游最高 tag
+          LATEST_UPSTREAM=$(git tag -l 'v*' | sort -V | tail -1)
+
+          echo "merged_tag=$LATEST_MERGED" >> $GITHUB_OUTPUT
+          echo "upstream_tag=$LATEST_UPSTREAM" >> $GITHUB_OUTPUT
+
+          if [ "$LATEST_MERGED" = "$LATEST_UPSTREAM" ]; then
+            echo "status=up-to-date" >> $GITHUB_OUTPUT
+          else
+            echo "status=outdated" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Merge upstream changes
+        if: steps.check.outputs.status == 'outdated'
+        run: |
+          echo "Merging upstream tag: ${{ steps.check.outputs.upstream_tag }}"
+          git merge --no-edit "${{ steps.check.outputs.upstream_tag }}" || {
+            echo "::warning::Merge conflict — auto-resolving with ours strategy"
+            # 冲突时优先保留我们的修改
+            git merge --abort
+            git merge "${{ steps.check.outputs.upstream_tag }}" -X ours --no-edit
+          }
+
+      - name: Strip promotion code
+        run: |
+          chmod +x scripts/strip-promotion.sh
+          bash scripts/strip-promotion.sh
+
+      - name: Commit and push
+        run: |
+          if ! git diff --staged --quiet || ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -m "sync: upstream ${{ steps.check.outputs.upstream_tag }} — promotion stripped"
+            git push origin clean
+            echo "✅ Pushed clean sync to branch: clean"
+          else
+            echo "No changes to commit"
+          fi
